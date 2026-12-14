@@ -22,19 +22,22 @@
  * the user disabled in the side-card settings is unregistered — so it is
  * absent from the native guide and `openTab` refuses it.
  */
-import type { Context } from '../../context-types.ts'
-import { addressBaseOf, resolveAddressPath } from '../address-base.ts'
-import { flushDraftBackups } from '../editor-draft-backup.ts'
-import { t } from '../locales.ts'
-import { splitTrailingLineSpec } from '../path-line.ts'
-import { baseName } from '../paths.ts'
-import { parseFileAddress } from '../resource-address.ts'
-import type { ContextDiagnostics } from '../context-diagnostics.ts'
+import type { Context } from '../../shared/context-types.ts'
+import { addressBaseOf, resolveAddressPath } from '../shell/address-base.ts'
+import { flushDraftBackups } from '../editor/editor-draft-backup.ts'
+import { t } from '../locales/index.ts'
+import { splitTrailingLineSpec } from '../explorer/path-line.ts'
+import { baseName } from '../explorer/paths.ts'
+import { parseFileAddress } from '../shell/resource-address.ts'
+import type { ContextDiagnostics } from '../shell/context-diagnostics.ts'
+import { isMultipleTab } from '../service.ts'
 import type { BetterSidebarService, TabDescriptor } from '../service.ts'
-import type { SidebarStore } from '../state.ts'
-import { webTerminals } from '../terminal-client.ts'
+import type { SidebarStore } from '../shell/state.ts'
+import { webTerminals } from '../terminal/terminal-client.ts'
 import type { NativeGuideCatalog } from './guide-catalog.ts'
-import { NativeGuide } from './guide.tsx'
+import type { HostTabCatalog } from './host-tabs.ts'
+import { NativeGuide } from './Guide.tsx'
+import { openClueSettingsWindow } from '../clues/windows/Settings.tsx'
 import { EDITOR_KIND, FILES_KIND, nativeId } from './guide-ids.ts'
 import { mountedSessionId } from './surface.ts'
 import {
@@ -44,7 +47,7 @@ import {
   type NativeTabInfo,
   type NativeTabParams,
   type NativeTabRecords,
-} from './tab-adapter.tsx'
+} from './TabAdapter.tsx'
 
 /**
  * Extensions DSH's own previews own, and this plugin therefore refuses.
@@ -180,6 +183,8 @@ function fileTitleOf(address: string): string | undefined {
 /** One descriptor's live native registrations. */
 interface Registration {
   readonly dispose: () => void
+  /** The registration's page-mode flag; a flip needs a fresh host type. */
+  readonly multiple: boolean
 }
 
 /**
@@ -246,6 +251,12 @@ function disposeSafely(dispose: () => void, what: string): void {
   }
 }
 
+
+/** Cordis refuses effects on a context whose plugin is already unloading. */
+function isInactiveContextError(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && (error as { code?: unknown }).code === 'INACTIVE_EFFECT'
+}
+
 /** Everything the registrations need. */
 export interface NativeSurfaceDeps {
   readonly ctx: Context
@@ -260,6 +271,12 @@ export interface NativeSurfaceDeps {
    * surface without mounting the start page).
    */
   readonly guideCatalog?: NativeGuideCatalog
+  /**
+   * The live inventory of tab types this plugin does NOT own (see
+   * ../host-tabs.ts). Forwarded to the settings window the start page opens,
+   * so its 侧边栏内容 grid lists the host types too (#874).
+   */
+  readonly hostTabs?: HostTabCatalog
   /**
    * The activation's optional dsh-context diagnostics controller (see
    * ../context-diagnostics.ts). Forwarded into the tab bodies' injected bag,
@@ -289,7 +306,7 @@ export interface NativeSurfaceDeps {
  * @returns a disposer unregistering everything.
  */
 export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
-  const { ctx, store, service, records, reportFailure, diagnostics, guideCatalog } = deps
+  const { ctx, store, service, records, reportFailure, diagnostics, guideCatalog, hostTabs } = deps
   // Bind the store BEFORE any body can render: the per-session state is the
   // authority for the explorer's expansion set, so the native surface and the
   // workbench share one set per session and a closed tab cannot drop it.
@@ -388,6 +405,9 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
                   catalog,
                   store,
                   service,
+                  ctx,
+                  sessionId: scope,
+                  onOpenSettings: () => { openClueSettingsWindow({ windows: service.windows, store, service, guideCatalog: catalog, hostTabs, group: 'general' }) },
                   ...(shellMenu === undefined ? {} : { shellMenu }),
                   ...(onBrowsePlugins === undefined ? {} : { onBrowsePlugins }),
                   ...(onCreatePlugin === undefined ? {} : { onCreatePlugin }),
@@ -473,12 +493,16 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
       const icon = descriptor.icon
       const disposeType = tabs.register({
         id,
-        kind: descriptor.id,
+        // The host routes by KIND; the descriptor's own id stays the plugin
+        // identity (and the slot key). A page that would collide with another
+        // plugin's kind declares its own via `nativeKind`.
+        kind: descriptor.nativeKind ?? descriptor.id,
         // 0.1.7: the host keeps a visited body MOUNTED through hiding,
         // tab selection and Session switches, so the plugin's own React state
         // (records, tree expansion, scroll, unsaved drafts) survives without
         // the adapter faking it.
         keepMounted: true,
+        ...(isMultipleTab(descriptor) ? { multiple: true } : {}),
         ...(isEditor
           ? {
             patterns: ['dsh-resource://file/**'],
@@ -584,7 +608,7 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
     /** Bring the live registrations in line with the registry + the settings. */
     const sync = (): void => {
       syncGuide()
-      const wanted = new Map<string, () => () => void>()
+      const wanted = new Map<string, { create: () => () => void; multiple: boolean }>()
       for (const descriptor of service.getTabs()) {
         if (!service.isTabEnabled(descriptor.id)) continue
         // A `bottomOnly` type lives in the plugin's own workbench and has no
@@ -592,7 +616,10 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
         // host's guide for a page it cannot draw (the bottom terminal is the
         // case — the host owns the right-Sidebar `terminal` kind outright).
         if (descriptor.bottomOnly === true) continue
-        wanted.set(descriptor.id, () => registerDescriptor(descriptor))
+        wanted.set(descriptor.id, {
+          create: () => registerDescriptor(descriptor),
+          multiple: isMultipleTab(descriptor),
+        })
       }
       for (const [descriptorId, registration] of live) {
         // `files` is this module's OWN takeover, never a descriptor (`wanted`
@@ -608,15 +635,26 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
         disposeSafely(() => registration.dispose(), `native tab type "${descriptorId}"`)
         live.delete(descriptorId)
       }
-      for (const [descriptorId, create] of wanted) {
-        if (live.has(descriptorId)) continue
+      for (const [descriptorId, entry] of wanted) {
+        const current = live.get(descriptorId)
+        if (current !== undefined) {
+          if (current.multiple === entry.multiple) continue
+          // The page mode flipped: the host type must be re-registered with the
+          // new occurrence identity. Existing tabs keep their own contentId.
+          disposeSafely(() => current.dispose(), `native tab type "${descriptorId}"`)
+          live.delete(descriptorId)
+        }
         // One descriptor must not take the rest of the surface down with it:
         // report and continue so the remaining types still register. `create`
         // has already released whatever it managed to install.
         try {
-          live.set(descriptorId, { dispose: create() })
+          live.set(descriptorId, { dispose: entry.create(), multiple: entry.multiple })
         } catch (error) {
-          reportFailure?.(`register ${descriptorId}`, error)
+          // A client-entry replacement disposes this activation while a late
+          // store/service pulse can still run one more sync(); the host refuses
+          // to create effects on an inactive context, which says nothing about
+          // the registration itself. Report everything else.
+          if (!isInactiveContextError(error)) reportFailure?.(`register ${descriptorId}`, error)
         }
       }
       // The built-in files kind follows the editor type's switch: with the
@@ -625,7 +663,7 @@ export function registerNativeSurface(deps: NativeSurfaceDeps): () => void {
       const hasFiles = live.has(FILES_KIND)
       if (wantsFiles && !hasFiles) {
         try {
-          live.set(FILES_KIND, { dispose: registerFilesKind(service.getTab(EDITOR_KIND)) })
+          live.set(FILES_KIND, { dispose: registerFilesKind(service.getTab(EDITOR_KIND)), multiple: false })
         } catch (error) {
           reportFailure?.(`register ${FILES_KIND}`, error)
         }

@@ -18,88 +18,49 @@
  * can never become a second right-Sidebar terminal capsule beside the host's
  * own. See docs/plans/2026-10-05-bottom-terminal-tab.md.
  */
-import { IconCodeOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
-import { useCallback, useSyncExternalStore } from 'react'
+import { IconCodeOutlineRegular, IconPanelLeftOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import {
   changesTabIcon, filesTabIcon, mediaTabIcon, sidechatTabIcon, tasksTabIcon, terminalTabIcon,
 } from './tab-icons.tsx'
-import { t } from '../locales.ts'
-import { openSidebarFile } from '../sidebar-file.ts'
-import { EditorHost } from '../EditorHost.tsx'
-import { OpenWithSettings } from '../open-with-settings.tsx'
+import { t } from '../locales/index.ts'
+import { openSidebarFile } from '../explorer/sidebar-file.ts'
+import { EditorHost } from '../editor/EditorHost.tsx'
+import { OpenWithSettings } from '../explorer/OpenWithSettings.tsx'
 import { CommitModelSettings } from '../changes/CommitModelSettings.tsx'
 import { ChangesTab, opCountOf } from '../changes/ChangesTab.tsx'
-import { DiffTab } from '../DiffTab.tsx'
-import { SubagentView } from '../SubagentView.tsx'
-import { consumeSidechatSeed, SideChatView, sidechatThreadIdOf } from '../SideChatView.tsx'
-import { LazyTerminalBottom } from '../terminal-lazy.tsx'
-import { MediaViewerTab } from '../MediaViewerTab.tsx'
-import { INSTANCE_FIELD, closeBottomTerminal, webTerminals } from '../terminal-client.ts'
-import { api } from '../api.ts'
-import { sidechatSubmitKeyOf } from '../prefs.ts'
-import { SIDECHAT_SUBMIT_KEY_DEFAULT, SIDECHAT_SUBMIT_KEY_SETTING } from '../../prefs-shared.ts'
-import type { Context } from '../../context-types.ts'
-import type { TabComponentProps, TabDescriptor } from '../service.ts'
-
-/** Host session surface (`ctx.get('uiWorkspace')`). Archive is optional. */
-interface ArchiveSessionFace {
-  archiveSession?: (sessionId: string, options: { stopActivity: boolean }) => Promise<void>
-}
+import { DiffTab } from '../changes/DiffTab.tsx'
+import { SubagentView } from '../tasks/SubagentView.tsx'
+import { LazyTerminalBottom } from '../terminal/TerminalLazy.tsx'
+import { MediaViewerTab } from '../media/MediaViewerTab.tsx'
+import { INSTANCE_FIELD, closeBottomTerminal, webTerminals } from '../terminal/terminal-client.ts'
+import { SIDECHAT_NATIVE_KIND } from '../native/tab-kinds.ts'
+import { SideChatHome } from '../sidechat/SideChatHome.tsx'
+import type { Context } from '../../shared/context-types.ts'
+import type { TabDescriptor } from '../service.ts'
 
 /**
- * Hide a closed Side Chat thread, then release its live agent.
+ * A fresh, collision-resistant id for a tab minted at open time.
  *
- * `stopActivity` settles a running turn before the session leaves the list.
- * The workspace service is optional: a missing service or a rejected archive
- * still disposes, and the close path itself never rejects. An unbound tab
- * never reaches here.
+ * `crypto.randomUUID` is restricted to secure contexts: a GUI served over
+ * plain `http://` on a LAN address exposes `crypto` but no `randomUUID`,
+ * and the unguarded calls used to take Side Chat and the bottom terminal down
+ * entirely (#1166). `getRandomValues` carries no such restriction, so the
+ * fallback keeps real entropy and only adds a base36 timestamp for
+ * readability — the ids only have to stay unique within one tab strip.
  */
-function releaseSidechat(ctx: Context, threadId: string): void {
-  const dispose = (): void => {
-    void api.sidechatDispose(threadId).catch(() => {})
+function freshId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
   }
-  void (async () => {
-    try {
-      const service = ctx.get('uiWorkspace') as unknown as ArchiveSessionFace | undefined
-      // Method call: an unbound `archiveSession` would lose the service as `this`.
-      if (service?.archiveSession !== undefined) {
-        await service.archiveSession(threadId, { stopActivity: true })
-      }
-    } catch {
-      // Archive is best-effort. Dispose still runs in finally.
-    } finally {
-      dispose()
-    }
-  })()
-}
-
-/**
- * The side-chat tab body.
- *
- * The composer's submit gesture is a user preference, so it must not be frozen
- * at mount: this body subscribes to the sidebar store's prefs snapshot (its
- * identity only changes on a settings write) and hands the resolved mode to
- * the view, which makes flipping the setting in the Side card settings page
- * reach an ALREADY MOUNTED tab. The value itself lives in the side-chat
- * feature's own plugin-owned settings blob (see `prefs-shared.ts`).
- * @param props - the composed tab props (ctx / store / scope / tab / visible).
- * @returns the side-chat view bound to the live submit-key preference.
- */
-function SideChatTab(props: TabComponentProps) {
-  const { ctx, store, scope, tab, visible } = props
-  const prefs = useSyncExternalStore(
-    useCallback((notify: () => void) => store.subscribe(notify), [store]),
-    useCallback(() => store.getSnapshot().prefs, [store]),
-  )
-  return (
-    <SideChatView
-      ctx={ctx}
-      scope={scope}
-      tab={tab}
-      visible={visible}
-      submitKey={sidechatSubmitKeyOf(prefs)}
-    />
-  )
+  const random = new Uint32Array(2)
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(random)
+  } else {
+    // No Web Crypto at all: two draws still stagger ids minted together.
+    random[0] = Math.floor(Math.random() * 0x1_0000_0000)
+    random[1] = Math.floor(Math.random() * 0x1_0000_0000)
+  }
+  return `${Date.now().toString(36)}-${Array.from(random, part => part.toString(36)).join('-')}`
 }
 
 /** The 6 built-in tab descriptors (the host owns the right-Sidebar terminal and browser). */
@@ -162,7 +123,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
           <OpenWithSettings pluginSettings={pluginSettings} updatePluginSetting={updatePluginSetting} />
         ),
       },
-      component: ({ ctx, store, scope, tab, visible, expanded, revealed, onToggleDir, onReferenceFile }) => (
+      component: ({ ctx, store, scope, tab, visible, expanded, revealed, onToggleDir, onReferenceFile, onAddToConversation }) => (
         <EditorHost
           ctx={ctx}
           store={store}
@@ -173,6 +134,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
           revealed={revealed ?? []}
           onToggleDir={onToggleDir ?? (() => { /* no-op */ })}
           onReferenceFile={onReferenceFile ?? (() => { /* no-op */ })}
+          onAddToConversation={onAddToConversation}
         />
       ),
     },
@@ -187,7 +149,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
       title: () => t('changes'),
       description: () => t('guideDescGit'),
       icon: changesTabIcon,
-      order: 20,
+      order: 16,
       single: true,
       // Custom settings panel (not a declarative toggle row): the pinned
       // commit-message model is picked from the DISCOVERED catalog, so the
@@ -216,7 +178,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
       title: () => t('subagent'),
       description: () => t('guideDescSubagent'),
       icon: tasksTabIcon,
-      order: 30,
+      order: 18,
       single: true,
       // Declarative settings: auto-open, default view, task folding, and the
       // jobs drawer switches share the existing Tasks card's settings gear.
@@ -276,75 +238,37 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
     },
     {
       id: 'sidechat',
+      // Namespaced host kind: the host's plain `sidechat` kind belongs to the
+      // official side-conversation plugin when it is installed, and a second
+      // extension implementation of one kind is rejected by the host.
+      nativeKind: SIDECHAT_NATIVE_KIND,
       title: () => t('sideChat'),
       description: () => t('guideDescSidechat'),
       icon: sidechatTabIcon,
-      order: 35,
-      // Codex-style: EVERY side conversation is its own tab. A plain open
-      // mints a fresh tab flagged `autoCreate` (the view creates the EMPTY
-      // thread on mount); a thread switch from the header menu parks the
-      // target id for a deterministic `sidechat:<threadId>` reattach tab.
-      createTab: () => {
-        const threadId = consumeSidechatSeed()
-        if (threadId !== undefined) {
-          return {
-            tab: {
-              id: `sidechat:${threadId}`,
-              type: 'sidechat',
-              title: t('sideChat'),
-              meta: { threadId },
-            },
-          }
-        }
-        return {
-          tab: {
-            id: `sidechat:new-${crypto.randomUUID()}`,
-            type: 'sidechat',
-            title: t('sideChatUntitled'),
-            meta: { autoCreate: true },
-          },
-        }
-      },
-      // One tab per thread: an already-open thread focuses instead of
-      // duplicating; unbound fresh tabs never dedupe (each mints its own).
-      dedupeKey: (tab) => sidechatThreadIdOf(tab),
-      // A bound thread is archived on close, then its live agent is released.
-      // Saving a copy first is the header's existing "save as new session";
-      // that action (and the explicit archive control) is unchanged. An
-      // unbound fresh tab has no session, so close cleans nothing up.
-      onClose: (tab) => {
-        const threadId = sidechatThreadIdOf(tab)
-        if (threadId !== undefined) releaseSidechat(ctx, threadId)
-      },
-      // The composer's submit gesture (Enter vs Cmd/Ctrl+Enter) is a
-      // plugin-owned setting: a select row under the side-chat card's gear in
-      // the Side card settings page, persisted in
-      // `pluginSettings.sidechat` — the feature-scoped seam, so no host
-      // PrefsSchema field is involved. `SideChatTab` reads it live, and
-      // `defaultValue` keeps the row honest before the first write (a fresh
-      // document has no blob, while the composer already sends on Enter).
-      settings: {
-        pluginToggles: [{
-          key: SIDECHAT_SUBMIT_KEY_SETTING,
-          type: 'select',
-          defaultValue: SIDECHAT_SUBMIT_KEY_DEFAULT,
-          title: () => t('settingsSidechatSubmitKeyTitle'),
-          desc: () => t('settingsSidechatSubmitKeyDesc'),
-          options: [
-            {
-              value: 'enter',
-              title: () => t('settingsSidechatSubmitEnter'),
-              desc: () => t('settingsSidechatSubmitEnterDesc'),
-            },
-            {
-              value: 'mod-enter',
-              title: () => t('settingsSidechatSubmitModEnter'),
-              desc: () => t('settingsSidechatSubmitModEnterDesc'),
-            },
-          ],
-        }],
-      },
-      component: SideChatTab,
+      // The host's New terminal guide stays at 20; keep the other pages before it.
+      order: 15,
+      // ONE page per conversation, and that page belongs to the official
+      // plugin (each side conversation is its own official tab). This page is
+      // the plugin's hub: start one, list them, install the official plugin
+      // when it is missing. It keeps the host's one-page identity per session
+      // instead of minting an occurrence per thread.
+      component: ({ ctx, scope }) => <SideChatHome ctx={ctx} sessionId={scope.sessionId} />,
+    },
+    {
+      // Session media (fork addition): the conversation's whole media history
+      // plus a plugin-owned thumbnail per row. `single: true` because the page
+      // IS the conversation — a second instance would show the same catalogue
+      // and capture the same thumbnails twice.
+      id: 'media',
+      title: () => t('mediaViewer'),
+      description: () => t('mediaGuideDesc'),
+      icon: mediaTabIcon,
+      // After the four host-facing pages (10..18) and before the bottom
+      // terminal (40): browsing past media is a follow-up act, not a starting
+      // point.
+      order: 38,
+      single: true,
+      component: MediaViewerTab,
     },
     {
       // The bottom workbench's terminal (#774). NOT the host's right-Sidebar
@@ -358,7 +282,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
       title: () => t('terminal'),
       description: () => t('guideDescTerminal'),
       icon: terminalTabIcon,
-      // Below the four host-facing pages (10..35) and above the hidden diff
+      // Below the host-facing pages (10..18) and above the hidden diff
       // tab: the terminal is a secondary tool, but a visible menu row.
       order: 40,
       bottomOnly: true,
@@ -370,10 +294,10 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
       // host binding by instance+run).
       createTab: () => ({
         tab: {
-          id: `terminal-bottom:${crypto.randomUUID()}`,
+          id: `terminal-bottom:${freshId()}`,
           type: 'terminal-bottom',
           title: t('terminal'),
-          meta: { [INSTANCE_FIELD]: crypto.randomUUID() },
+          meta: { [INSTANCE_FIELD]: freshId() },
         },
       }),
       // The service is probed, never injected (it is absent on deployments
@@ -411,22 +335,6 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
         tab.diff === undefined ? null
           : <DiffTab scope={scope} diff={tab.diff} />
       ),
-    },
-    {
-      // Session media (fork addition): the conversation's whole media history
-      // plus a plugin-owned thumbnail per row. `single: true` because the page
-      // IS the conversation — a second instance would show the same catalogue
-      // and capture the same thumbnails twice.
-      id: 'media',
-      title: () => t('mediaViewer'),
-      description: () => t('mediaGuideDesc'),
-      icon: mediaTabIcon,
-      // After the four host-facing pages (10..35) and before the bottom
-      // terminal (40): browsing past media is a follow-up act, not a starting
-      // point.
-      order: 38,
-      single: true,
-      component: MediaViewerTab,
     },
   ]
 }
